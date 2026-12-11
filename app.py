@@ -11,10 +11,22 @@ from data_fetcher import (
     get_realtime_quote, get_intraday_data, get_latest_data,
     get_ticker_info, get_financials, get_news,
     get_institutional_holders, get_analyst_recommendations,
-    get_options_dates,
+    get_options_dates, get_currency_info,
 )
-from alert_utils import price_crosses_threshold
+from alert_utils import check_price_alert
 from signals import composite_signal
+from predictor import has_tensorflow, load_lstm_model, run_price_prediction
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_lstm():
+    if not has_tensorflow():
+        return None
+    return load_lstm_model()
+
+
+def _fmt_price(val, sym: str) -> str:
+    return f"{sym}{val:,.2f}" if val is not None else "—"
 
 # ─── Page Config ─────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -52,11 +64,12 @@ st.markdown("""
 
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 st.sidebar.header("⚙️ Configuration")
-ticker      = st.sidebar.text_input("Stock Ticker", "AAPL").upper().strip()
-start_date  = st.sidebar.date_input("Start Date", datetime(2022, 1, 1))
-end_date    = st.sidebar.date_input("End Date", datetime.today())
-intraday_iv = st.sidebar.selectbox("Intraday Interval", ["1 min","5 min","15 min","30 min","1 hour"])
-refresh_opt = st.sidebar.selectbox("Auto Refresh", ["None","1 min","5 min","15 min"])
+ticker        = st.sidebar.text_input("Stock Ticker (e.g. AAPL, TCS.NS, JSWSTEEL.NS)", "AAPL").upper().strip()
+start_date    = st.sidebar.date_input("Start Date", datetime(2022, 1, 1))
+end_date      = st.sidebar.date_input("End Date", datetime.today())
+intraday_iv   = st.sidebar.selectbox("Intraday Interval", ["1 min","5 min","15 min","30 min","1 hour"])
+forecast_days = st.sidebar.slider("AI Forecast Horizon (Days)", min_value=1, max_value=15, value=7)
+refresh_opt   = st.sidebar.selectbox("Auto Refresh", ["None","1 min","5 min","15 min"])
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("📊 Chart Overlays")
@@ -65,11 +78,6 @@ show_bb     = st.sidebar.checkbox("Bollinger Bands",       value=False)
 show_volume = st.sidebar.checkbox("Volume Panel",          value=True)
 show_macd   = st.sidebar.checkbox("MACD Panel",            value=True)
 show_rsi    = st.sidebar.checkbox("RSI Panel",             value=True)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("🔔 Price Alert")
-alert_price     = st.sidebar.number_input("Alert Price ($)", min_value=0.0, value=0.0, step=1.0)
-alert_direction = st.sidebar.selectbox("Direction", ["Above", "Below"])
 
 start_str = start_date.strftime("%Y-%m-%d")
 end_str   = end_date.strftime("%Y-%m-%d")
@@ -81,14 +89,27 @@ plt.rcParams.update({"text.color": "white", "axes.labelcolor": "white",
                      "xtick.color": "white", "ytick.color": "white"})
 
 # ─── Header ───────────────────────────────────────────────────────────────────
-st.title(f"📈 Price Trend")
+st.title("📈 Price Trend — Stock Analysis & Prediction")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # BLOCK A — REAL-TIME QUOTE
-# ══════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
+st.markdown('<div class="section-header">⚡ Real-Time Quote</div>', unsafe_allow_html=True)
 
 with st.spinner("Fetching live quote…"):
     q = get_realtime_quote(ticker)
+
+curr      = get_currency_info(ticker, quote=q)
+curr_sym  = curr["symbol"]
+curr_code = curr["code"]
+curr_tz   = curr["tz"]
+is_india  = curr["is_india"]
+
+with st.sidebar:
+    st.markdown("---")
+    st.subheader("🔔 Price Alert")
+    alert_price     = st.number_input(f"Alert Price ({curr_sym})", min_value=0.0, value=0.0, step=1.0)
+    alert_direction = st.selectbox("Direction", ["Above", "Below"])
 
 market_state = q.get("market_state", "UNKNOWN")
 state_color  = {"REGULAR": "🟢", "PRE": "🟡", "POST": "🟠", "CLOSED": "🔴"}.get(market_state, "⚪")
@@ -96,6 +117,7 @@ st.caption(
     f"**{q.get('short_name', ticker)}** &nbsp;|&nbsp; "
     f"{state_color} Market: **{market_state}** &nbsp;|&nbsp; "
     f"Exchange: {q.get('exchange','—')} &nbsp;|&nbsp; "
+    f"Currency: **{curr_code}** &nbsp;|&nbsp; "
     f"Last fetched: {q.get('fetched_at','—')} "
     f"*(Yahoo Finance ~15 min delayed during market hours)*"
 )
@@ -104,15 +126,15 @@ lp  = q.get("last_price")
 chg = q.get("change", 0) or 0
 pct = q.get("pct_change", 0) or 0
 c1, c2, c3, c4, c5, c6, c7 = st.columns(7)
-c1.metric("Last Price",     f"${lp:.2f}"       if lp  else "—", f"{chg:+.2f} ({pct:+.2f}%)" if lp else None)
-c2.metric("Open",           f"${q['open']:.2f}"         if q.get("open")        else "—")
-c3.metric("Day High",       f"${q['day_high']:.2f}"     if q.get("day_high")    else "—")
-c4.metric("Day Low",        f"${q['day_low']:.2f}"      if q.get("day_low")     else "—")
-c5.metric("Prev Close",     f"${q['previous_close']:.2f}"if q.get("previous_close") else "—")
+c1.metric("Last Price",     _fmt_price(lp, curr_sym),                    f"{chg:+.2f} ({pct:+.2f}%)" if lp is not None else None)
+c2.metric("Open",           _fmt_price(q.get("open"), curr_sym))
+c3.metric("Day High",       _fmt_price(q.get("day_high"), curr_sym))
+c4.metric("Day Low",        _fmt_price(q.get("day_low"), curr_sym))
+c5.metric("Prev Close",     _fmt_price(q.get("previous_close"), curr_sym))
 c6.metric("Volume",         f"{int(q['last_volume']):,}" if q.get("last_volume") else "—")
 c7.metric("52W High/Low",
-          f"${q['52w_high']:.2f}" if q.get("52w_high") else "—",
-          f"/ ${q['52w_low']:.2f}" if q.get("52w_low") else None)
+          _fmt_price(q.get("52w_high"), curr_sym),
+          f"/ {_fmt_price(q.get('52w_low'), curr_sym)}" if q.get("52w_low") else None)
 
 # Pre/Post market
 pre  = q.get("pre_market_price")
@@ -121,17 +143,15 @@ if pre or post:
     pm1, pm2 = st.columns(2)
     if pre:
         pre_chg = (q.get("pre_market_change") or 0) * 100
-        pm1.metric("🌅 Pre-Market Price", f"${pre:.2f}", f"{pre_chg:+.2f}%")
+        pm1.metric("🌅 Pre-Market Price", _fmt_price(pre, curr_sym), f"{pre_chg:+.2f}%")
     if post:
         post_chg = (q.get("post_market_change") or 0) * 100
-        pm2.metric("🌆 After-Hours Price", f"${post:.2f}", f"{post_chg:+.2f}%")
+        pm2.metric("🌆 After-Hours Price", _fmt_price(post, curr_sym), f"{post_chg:+.2f}%")
 
 # Alert
-if alert_price > 0 and lp:
-    if (alert_direction == "Above" and lp > alert_price) or \
-       (alert_direction == "Below" and lp < alert_price):
-        st.warning(f"🔔 **Alert triggered!** {ticker} is {'above' if alert_direction=='Above' else 'below'} "
-                   f"${alert_price:.2f} — Current: ${lp:.2f}")
+if check_price_alert(lp, alert_price, alert_direction):
+    st.warning(f"🔔 **Alert triggered!** {ticker} is {'above' if alert_direction=='Above' else 'below'} "
+               f"{_fmt_price(alert_price, curr_sym)} — Current: {_fmt_price(lp, curr_sym)}")
 
 st.divider()
 
@@ -141,7 +161,7 @@ st.divider()
 st.markdown('<div class="section-header">🕐 Intraday Chart</div>', unsafe_allow_html=True)
 
 with st.spinner("Fetching intraday data…"):
-    idf = get_intraday_data(ticker, intraday_iv)
+    idf = get_intraday_data(ticker, intraday_iv, target_tz=curr_tz)
 
 if idf is not None and not idf.empty:
     fig_i, (ax_i1, ax_i2) = plt.subplots(2, 1, figsize=(14, 6), sharex=True,
@@ -155,7 +175,7 @@ if idf is not None and not idf.empty:
 
     ax_i1.plot(idf.index, close_i, color="#00d4ff", linewidth=1.5, label=f"{intraday_iv} Close")
     ax_i1.fill_between(idf.index, close_i, close_i.min(), alpha=0.08, color="#00d4ff")
-    ax_i1.set_ylabel("Price (USD)", fontsize=9)
+    ax_i1.set_ylabel(f"Price ({curr_code})", fontsize=9)
     ax_i1.legend(fontsize=8, framealpha=0.3)
     title_date = idf.index[-1].strftime("%A, %d %b %Y") if len(idf) else "Recent"
     ax_i1.set_title(f"{ticker} — Intraday ({title_date})", fontsize=12)
@@ -201,9 +221,15 @@ try:
 
         ca, cb, cc, cd, ce = st.columns(5)
         mc = info.get("marketCap", 0) or 0
-        ca.metric("Market Cap",     f"${mc/1e9:.2f}B")
-        cb.metric("P/E Ratio",      f"{info.get('trailingPE', '—')}")
-        cc.metric("EPS (TTM)",      f"${info.get('trailingEps', '—')}")
+        if mc:
+            mcap_str = f"{curr_sym}{mc/1e7:,.2f} Cr" if is_india else f"{curr_sym}{mc/1e9:.2f}B"
+        else:
+            mcap_str = "—"
+        ca.metric("Market Cap",     mcap_str)
+        pe_val = info.get("trailingPE")
+        cb.metric("P/E Ratio",      f"{pe_val:.2f}" if isinstance(pe_val, (int, float)) else "—")
+        eps_val = info.get("trailingEps")
+        cc.metric("EPS (TTM)",      f"{curr_sym}{eps_val:.2f}" if isinstance(eps_val, (int, float)) else "—")
         div = info.get("dividendYield")
         cd.metric("Dividend Yield", f"{div*100:.2f}%" if div else "—")
         ce.metric("Beta",           f"{info.get('beta', '—')}")
@@ -218,7 +244,7 @@ try:
     # ══════════════════════════════════════════════════════════════════════════
     st.markdown('<div class="section-header">🎯 Buy / Sell Signal Analysis</div>', unsafe_allow_html=True)
 
-    comp = composite_signal(df)
+    comp = composite_signal(df, currency_symbol=curr_sym)
     verdict = comp["verdict"]
 
     verdict_styles = {
@@ -326,7 +352,7 @@ try:
         ax0.scatter(buy_x,  buy_y,  marker="^", color="#00ff88", s=60, zorder=5, label="MACD Buy ▲")
         ax0.scatter(sell_x, sell_y, marker="v", color="#ff4444", s=60, zorder=5, label="MACD Sell ▼")
 
-    ax0.set_ylabel("Price (USD)", fontsize=9)
+    ax0.set_ylabel(f"Price ({curr_code})", fontsize=9)
     ax0.legend(loc="upper left", fontsize=7.5, framealpha=0.25)
     ax0.set_title(f"{ticker}  |  {start_str} → {end_str}", fontsize=12)
 
@@ -367,6 +393,80 @@ try:
     st.divider()
 
     # ══════════════════════════════════════════════════════════════════════════
+    # BLOCK E2 — AI PRICE PREDICTION & MODEL EVALUATION
+    # ══════════════════════════════════════════════════════════════════════════
+    st.markdown('<div class="section-header">🤖 AI Price Prediction & Model Evaluation</div>', unsafe_allow_html=True)
+
+    try:
+        with st.spinner("Running price prediction model…"):
+            pred_res = run_price_prediction(df, horizon=forecast_days, model=_get_cached_lstm())
+
+        m = pred_res["metrics"]
+        st.caption(
+            f"Engine: **{pred_res['engine']}** &nbsp;|&nbsp; "
+            f"Train Split: **{pred_res['train_size']}** days &nbsp;|&nbsp; "
+            f"Test Split: **{pred_res['test_size']}** days &nbsp;|&nbsp; "
+            f"Lookback Window: **100** days"
+        )
+
+        last_act = pred_res["last_actual"]
+        nxt_pred = pred_res["next_day_pred"]
+        nxt_chg  = ((nxt_pred - last_act) / last_act * 100.0) if last_act else 0.0
+        end_pred = pred_res["horizon_end_pred"]
+        end_chg  = pred_res["expected_change_pct"]
+
+        p1, p2, p3, p4, p5, p6, p7 = st.columns(7)
+        p1.metric("Next-Day Forecast", _fmt_price(nxt_pred, curr_sym), f"{nxt_chg:+.2f}%")
+        p2.metric(f"{forecast_days}-Day Target", _fmt_price(end_pred, curr_sym), f"{end_chg:+.2f}%")
+        p3.metric("RMSE", _fmt_price(m["rmse"], curr_sym))
+        p4.metric("MAE", _fmt_price(m["mae"], curr_sym))
+        p5.metric("MAPE", f"{m['mape']:.2f}%")
+        p6.metric("R² Score", f"{m['r2']:.4f}")
+        p7.metric("Direction Acc.", f"{m['directional_accuracy']:.1f}%")
+
+        col_p1, col_p2 = st.columns([2, 1])
+        with col_p1:
+            fig_p, ax_p = plt.subplots(figsize=(10, 4.2))
+            fig_p.patch.set_facecolor(DARK_BG)
+            ax_p.set_facecolor(DARK_BG)
+            ax_p.plot(pred_res["test_dates"], pred_res["test_actual"],
+                      color="#00d4ff", linewidth=1.5, label="Actual Close (Test)")
+            ax_p.plot(pred_res["test_dates"], pred_res["test_predicted"],
+                      color="#f5a623", linewidth=1.4, linestyle="--", label="Predicted Close (Test)")
+
+            # Stitch last actual point to future forecast
+            f_dates = [pred_res["test_dates"][-1]] + list(pred_res["future_dates"])
+            f_vals  = [last_act] + list(pred_res["future_predicted"])
+            ax_p.plot(f_dates, f_vals, color="#00ff88", linewidth=2.0,
+                      marker="o", markersize=4, label=f"{forecast_days}-Day Forecast")
+
+            ax_p.set_title(f"{ticker} — Actual vs. Predicted Price ({curr_code})", fontsize=11)
+            ax_p.set_ylabel(f"Price ({curr_code})", fontsize=9)
+            ax_p.xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
+            ax_p.legend(loc="upper left", fontsize=8, framealpha=0.25)
+            ax_p.grid(alpha=0.1)
+            plt.tight_layout()
+            st.pyplot(fig_p)
+            plt.close(fig_p)
+
+        with col_p2:
+            st.markdown(f"**Next {forecast_days} Trading Days Forecast**")
+            fut_df = pd.DataFrame({
+                "Date": [d.strftime("%Y-%m-%d") for d in pred_res["future_dates"]],
+                f"Predicted ({curr_sym})": [round(float(v), 2) for v in pred_res["future_predicted"]],
+                "vs Current (%)": [round(((float(v) - last_act) / last_act * 100.0) if last_act else 0.0, 2)
+                                   for v in pred_res["future_predicted"]],
+            })
+            st.dataframe(fut_df, use_container_width=True, hide_index=True, height=300)
+
+    except ValueError as ve:
+        st.info(f"ℹ️ {ve}")
+    except Exception as pe:
+        st.warning(f"⚠️ Prediction unavailable: {pe}")
+
+    st.divider()
+
+    # ══════════════════════════════════════════════════════════════════════════
     # BLOCK F — KEY METRICS SNAPSHOT
     # ══════════════════════════════════════════════════════════════════════════
     st.markdown('<div class="section-header">📉 Performance & Volatility</div>', unsafe_allow_html=True)
@@ -390,7 +490,7 @@ try:
     c2.metric("Return 3M",   f"{r3m:+.1f}%"   if r3m  is not None else "—")
     c3.metric("Return 6M",   f"{r6m:+.1f}%"   if r6m  is not None else "—")
     c4.metric("Return 1Y",   f"{r1y:+.1f}%"   if r1y  is not None else "—")
-    c5.metric("ATR (14)",    f"${atr_v:.2f}"   if atr_v   is not None else "—")
+    c5.metric("ATR (14)",    _fmt_price(atr_v, curr_sym) if atr_v is not None else "—")
     c6.metric("Volatility",  f"{vol30:.1f}%"   if vol30   is not None else "—")
     c7.metric("Stoch RSI",   f"{stochrsi:.2f}" if stochrsi is not None else "—",
               "Overbought" if stochrsi and stochrsi > 0.8 else "Oversold" if stochrsi and stochrsi < 0.2 else "Neutral")
@@ -486,12 +586,15 @@ with st.spinner("Loading options…"):
     opt_dates, calls, puts = get_options_dates(ticker)
 if opt_dates:
     sel_exp = st.selectbox("Expiry Date", opt_dates)
+    if sel_exp != opt_dates[0]:
+        with st.spinner("Loading selected expiry…"):
+            _, calls, puts = get_options_dates(ticker, expiry=sel_exp)
     ot1, ot2 = st.tabs(["📗 Calls", "📕 Puts"])
     for otab, odf in [(ot1, calls), (ot2, puts)]:
         with otab:
             cols_o = [c for c in ["strike","lastPrice","bid","ask","volume","openInterest","impliedVolatility"] if c in odf.columns]
             if not odf.empty:
-                st.dataframe(odf[cols_o].style.format("{:.2f}"), use_container_width=True)
+                st.dataframe(odf[cols_o].style.format("{:.2f}", na_rep="—"), use_container_width=True)
 else:
     st.info("No options data available.")
 

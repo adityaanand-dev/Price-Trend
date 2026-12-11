@@ -108,7 +108,7 @@ def sma_crossover_signal(df: pd.DataFrame) -> dict:
                     f"SMA50 below SMA200 — downtrend ({gap:.1f}% gap)", s50_now)
 
 
-def price_vs_sma_signal(df: pd.DataFrame) -> dict:
+def price_vs_sma_signal(df: pd.DataFrame, currency_symbol: str = "$") -> dict:
     """Price position relative to SMA20 and SMA50."""
     if "SMA20" not in df.columns or "SMA50" not in df.columns:
         return _neutral("Price/SMA", "SMA not available", "—")
@@ -123,10 +123,10 @@ def price_vs_sma_signal(df: pd.DataFrame) -> dict:
 
     if price > s20 > s50:
         return _sig("Price/SMA", "BUY",  +1, "Strong",
-                    f"Price (${price:.2f}) > SMA20 (${s20:.2f}) > SMA50 (${s50:.2f})", price)
+                    f"Price ({currency_symbol}{price:.2f}) > SMA20 ({currency_symbol}{s20:.2f}) > SMA50 ({currency_symbol}{s50:.2f})", price)
     elif price < s20 < s50:
         return _sig("Price/SMA", "SELL", -1, "Strong",
-                    f"Price (${price:.2f}) < SMA20 (${s20:.2f}) < SMA50 (${s50:.2f})", price)
+                    f"Price ({currency_symbol}{price:.2f}) < SMA20 ({currency_symbol}{s20:.2f}) < SMA50 ({currency_symbol}{s50:.2f})", price)
     elif price > s50:
         return _sig("Price/SMA", "BUY",  +1, "Weak",
                     f"Price above SMA50 — mild bullish bias", price)
@@ -201,7 +201,7 @@ def volume_signal(df: pd.DataFrame) -> dict:
                     f"Normal volume ({ratio:.1f}x avg)", vol_now)
 
 
-def trend_signal(df: pd.DataFrame) -> dict:
+def trend_signal(df: pd.DataFrame, currency_symbol: str = "$") -> dict:
     """Short-term trend: 5-day vs 20-day price momentum."""
     if "Close" not in df.columns or len(df) < 20:
         return _neutral("Trend", "Not enough data", "—")
@@ -214,13 +214,13 @@ def trend_signal(df: pd.DataFrame) -> dict:
 
     if pct > 2:
         return _sig("Trend", "BUY",  +1, "Strong",
-                    f"5-day avg ${m5:.2f} is {pct:.1f}% above 20-day avg — strong uptrend", pct)
+                    f"5-day avg {currency_symbol}{m5:.2f} is {pct:.1f}% above 20-day avg — strong uptrend", pct)
     elif pct > 0.5:
         return _sig("Trend", "BUY",  +1, "Moderate",
                     f"Short-term uptrend (5d avg {pct:.1f}% above 20d avg)", pct)
     elif pct < -2:
         return _sig("Trend", "SELL", -1, "Strong",
-                    f"5-day avg ${m5:.2f} is {abs(pct):.1f}% below 20-day avg — strong downtrend", pct)
+                    f"5-day avg {currency_symbol}{m5:.2f} is {abs(pct):.1f}% below 20-day avg — strong downtrend", pct)
     elif pct < -0.5:
         return _sig("Trend", "SELL", -1, "Moderate",
                     f"Short-term downtrend (5d avg {abs(pct):.1f}% below 20d avg)", pct)
@@ -231,7 +231,7 @@ def trend_signal(df: pd.DataFrame) -> dict:
 
 # ─── Composite Signal ────────────────────────────────────────────────────────
 
-def composite_signal(df: pd.DataFrame) -> dict:
+def composite_signal(df: pd.DataFrame, currency_symbol: str = "$") -> dict:
     """
     Run all signals and compute a weighted composite verdict.
 
@@ -256,13 +256,13 @@ def composite_signal(df: pd.DataFrame) -> dict:
     }
 
     runners = {
-        "RSI":       rsi_signal,
-        "MACD":      macd_signal,
-        "SMA Cross": sma_crossover_signal,
-        "Price/SMA": price_vs_sma_signal,
-        "Bollinger": bollinger_signal,
-        "Volume":    volume_signal,
-        "Trend":     trend_signal,
+        "RSI":       lambda d: rsi_signal(d),
+        "MACD":      lambda d: macd_signal(d),
+        "SMA Cross": lambda d: sma_crossover_signal(d),
+        "Price/SMA": lambda d: price_vs_sma_signal(d, currency_symbol),
+        "Bollinger": lambda d: bollinger_signal(d),
+        "Volume":    lambda d: volume_signal(d),
+        "Trend":     lambda d: trend_signal(d, currency_symbol),
     }
 
     results   = []

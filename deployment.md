@@ -37,7 +37,10 @@ WORKDIR /app
 COPY requirements.txt .
 COPY app.py .
 COPY data_fetcher.py .
+COPY signals.py .
+COPY predictor.py .
 COPY alert_utils.py .
+COPY keras_model.h5 .
 
 # Install dependencies.
 RUN pip install --no-cache-dir -r requirements.txt

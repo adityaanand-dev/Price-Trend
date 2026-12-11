@@ -56,6 +56,37 @@ def get_realtime_quote(ticker: str) -> dict:
     }
 
 
+_INDIAN_EXCHANGES = {"NSI", "NSE", "BSE", "BOM"}
+
+
+def get_currency_info(ticker: str, quote: dict | None = None, info: dict | None = None) -> dict:
+    """
+    Determine display currency symbol/code and exchange timezone.
+    Indian stocks (.NS/.BO, INR, NSE/BSE, country=India) display in 'Rs.' (IST);
+    all companies outside India display in '$'.
+    """
+    t_up = (ticker or "").upper().strip()
+    q_curr = ((quote or {}).get("currency") or "").upper()
+    i_curr = ((info or {}).get("currency") or "").upper()
+    exch = ((quote or {}).get("exchange") or (info or {}).get("exchange") or "").upper()
+    country = ((info or {}).get("country") or "").strip().lower()
+
+    is_india = (
+        t_up.endswith((".NS", ".BO"))
+        or q_curr == "INR"
+        or i_curr == "INR"
+        or exch in _INDIAN_EXCHANGES
+        or country == "india"
+    )
+
+    if is_india:
+        return {"symbol": "Rs.", "code": "INR", "tz": "Asia/Kolkata", "is_india": True}
+
+    raw_tz = (quote or {}).get("timezone")
+    tz = raw_tz if raw_tz and raw_tz != "—" else "America/New_York"
+    return {"symbol": "$", "code": "USD", "tz": tz, "is_india": False}
+
+
 def _safe(obj, attr):
     try:
         v = getattr(obj, attr)
@@ -74,7 +105,7 @@ _INTRADAY_INTERVALS = {
     "1 hour": "60m",
 }
 
-def get_intraday_data(ticker: str, interval_label: str = "5 min") -> pd.DataFrame:
+def get_intraday_data(ticker: str, interval_label: str = "5 min", target_tz: str = "America/New_York") -> pd.DataFrame:
     """
     Fetch intraday OHLCV data for today (or last trading day).
     interval_label: one of '1 min', '5 min', '15 min', '30 min', '1 hour'
@@ -97,10 +128,17 @@ def get_intraday_data(ticker: str, interval_label: str = "5 min") -> pd.DataFram
             progress=False,
             auto_adjust=True,
         )
+    if df.empty:
+        return df
     # Flatten MultiIndex
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    df.index = df.index.tz_convert("America/New_York")
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    try:
+        df.index = df.index.tz_convert(target_tz)
+    except Exception:
+        df.index = df.index.tz_convert("America/New_York")
     return df
 
 
@@ -226,14 +264,15 @@ def get_analyst_recommendations(ticker: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def get_options_dates(ticker: str):
+def get_options_dates(ticker: str, expiry: str | None = None):
     t = yf.Ticker(ticker)
     try:
-        dates = t.options
+        dates = list(t.options or [])
         if not dates:
             return [], pd.DataFrame(), pd.DataFrame()
-        chain = t.option_chain(dates[0])
-        return list(dates), chain.calls, chain.puts
+        chosen = expiry if expiry in dates else dates[0]
+        chain = t.option_chain(chosen)
+        return dates, chain.calls, chain.puts
     except Exception:
         return [], pd.DataFrame(), pd.DataFrame()
 
